@@ -130,7 +130,7 @@ func New(ctx context.Context, cfg *config.Config) (*Bot, error) {
 // in the background until ctx is cancelled.
 func (b *Bot) Start(ctx context.Context) error {
 	log := logging.From(ctx)
-	if err := b.helper.Init(ctx); err != nil {
+	if err := b.initCrypto(ctx); err != nil {
 		return fmt.Errorf("initializing e2ee: %w", err)
 	}
 	// Wrapped, not the bare helper: every room send goes through
@@ -815,6 +815,37 @@ func BuildMarkdown(n notify.Notification) string {
 		sb.WriteString(n.Body)
 	}
 	return sb.String()
+}
+
+// errVanishedDeviceKeys is the text mautrix's cryptohelper returns when the
+// local olm account says its keys were uploaded but the homeserver has none
+// for our device. mautrix exposes no sentinel for it, so it is matched by
+// text; the integration test fails if an upgrade rewords it.
+const errVanishedDeviceKeys = "olm account is marked as shared, keys seem to have disappeared from the server"
+
+// initCrypto runs the crypto helper's Init, recovering from vanished device
+// keys. The homeserver can recreate our device without its keys: deleting
+// and re-adding the device (MAS device sync after an auth outage, an admin
+// logout) drops its e2e key rows while the bot's store still marks the
+// account as shared, and mautrix then refuses to start, forever. The local
+// olm account is intact, so clearing the shared flag and running Init again
+// re-uploads the same identity keys plus fresh one-time keys under the same
+// device ID; cross-signing is re-checked by ensureVerified afterwards.
+func (b *Bot) initCrypto(ctx context.Context) error {
+	err := b.helper.Init(ctx)
+	if err == nil || !strings.Contains(err.Error(), errVanishedDeviceKeys) {
+		return err
+	}
+	logging.From(ctx).Warn("device keys vanished from the homeserver, re-uploading them",
+		"device_id", b.client.DeviceID)
+	mach := b.helper.Machine()
+	acc := mach.GetAccount()
+	acc.Shared = false
+	if err := mach.CryptoStore.PutAccount(ctx, acc); err != nil {
+		return fmt.Errorf("clearing olm account shared flag: %w", err)
+	}
+	mach.Destroy()
+	return b.helper.Init(ctx)
 }
 
 // Close releases the crypto store.

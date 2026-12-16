@@ -260,3 +260,94 @@ func waitForEdit(t *testing.T, c *client, timeout time.Duration) message {
 		}
 	}
 }
+
+// TestRecoversFromVanishedDeviceKeys reproduces the prod outage where the
+// homeserver dropped and re-created the bot's device (MAS device sync after
+// an auth outage): the device came back with no e2e keys while the bot's
+// store still said they were uploaded, and every restart died on
+// "olm account is marked as shared, keys seem to have disappeared". The bot
+// must re-upload its keys and stay decryptable instead of crash-looping.
+func TestRecoversFromVanishedDeviceKeys(t *testing.T) {
+	ctx := context.Background()
+	homeserver := startSynapse(ctx, t)
+	verifier := newClient(t, ctx, homeserver, "admin")
+	roomID := createEncryptedRoom(t, ctx, verifier, "@notifier:localhost")
+
+	cfg := &config.Config{
+		DataDir:  t.TempDir(),
+		LogLevel: "warn",
+		Matrix: config.Matrix{
+			Homeserver: homeserver,
+			UserID:     "@notifier:localhost",
+			Password:   "password",
+		},
+		Database: config.Database{Type: "sqlite", URI: filepath.Join(t.TempDir(), "bot.db")},
+	}
+
+	// First run: keys uploaded, account marked shared, room joined.
+	runCtx, stop := context.WithCancel(ctx)
+	bot, err := matrix.New(runCtx, cfg)
+	require.NoError(t, err)
+	require.NoError(t, bot.Start(runCtx))
+	require.Eventually(t, func() bool {
+		joined, _ := bot.RoomStatus(ctx, roomID)
+		return joined
+	}, 30*time.Second, time.Second, "bot should join the encrypted room")
+	stop()
+	require.NoError(t, bot.Close())
+
+	// Delete the bot's device server-side, which drops its e2e key rows.
+	// The next login with the stored device ID re-creates the device bare.
+	admin, err := mautrix.NewClient(homeserver, "", "")
+	require.NoError(t, err)
+	_, err = admin.Login(ctx, &mautrix.ReqLogin{
+		Type:             mautrix.AuthTypePassword,
+		Identifier:       mautrix.UserIdentifier{Type: mautrix.IdentifierTypeUser, User: "notifier"},
+		Password:         "password",
+		StoreCredentials: true,
+	})
+	require.NoError(t, err)
+	devices, err := admin.GetDevicesInfo(ctx)
+	require.NoError(t, err)
+	var botDevices []id.DeviceID
+	for _, d := range devices.Devices {
+		if d.DeviceID != admin.DeviceID {
+			botDevices = append(botDevices, d.DeviceID)
+		}
+	}
+	require.NotEmpty(t, botDevices)
+	require.NoError(t, admin.DeleteDevices(ctx, &mautrix.ReqDeleteDevices[any]{
+		Devices: botDevices,
+		Auth: map[string]any{
+			"type":       mautrix.AuthTypePassword,
+			"identifier": map[string]string{"type": string(mautrix.IdentifierTypeUser), "user": "notifier"},
+			"password":   "password",
+		},
+	}))
+
+	// Restart on the same store: must recover, not fail on the shared flag.
+	bot2, err := matrix.New(ctx, cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = bot2.Close() })
+	require.NoError(t, bot2.Start(ctx), "bot must recover from device keys vanishing server-side")
+	require.Eventually(t, func() bool { return bot2.Status(ctx).Verified }, 20*time.Second, time.Second,
+		"recovered device should be cross-signed again")
+
+	resp, err := admin.QueryKeys(ctx, &mautrix.ReqQueryKeys{
+		DeviceKeys: map[id.UserID]mautrix.DeviceIDList{"@notifier:localhost": {}},
+	})
+	require.NoError(t, err)
+	var withKeys int
+	for _, d := range resp.DeviceKeys["@notifier:localhost"] {
+		if len(d.Keys) > 0 {
+			withKeys++
+		}
+	}
+	require.Equal(t, 1, withKeys, "exactly the bot's device should have keys on the server again")
+
+	const marker = "after-key-recovery-payload"
+	_, err = bot2.Send(ctx, roomID, notify.Notification{Title: "recovered", Body: marker})
+	require.NoError(t, err)
+	got := waitForDecryptedMessage(t, verifier, 30*time.Second)
+	require.Contains(t, got.body, marker, "verifier should decrypt messages from the recovered device")
+}

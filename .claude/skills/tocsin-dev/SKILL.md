@@ -275,9 +275,15 @@ admin, open the room, "Verify user" on the bot — it auto-accepts SAS.
 - **`olm account is marked as shared, keys seem to have disappeared`** —
   something logged out the bot's device. Known cause: Synapse admin
   `PUT /_synapse/admin/v2/users/<id>` with a password logs out all devices
-  unless `"logout_devices": false` (bootstrap.sh passes it). Fix: point the
-  bot at an empty crypto store; with `data_dir/recovery.key` intact it
-  re-verifies automatically as a new device.
+  unless `"logout_devices": false` (bootstrap.sh passes it); in prod, MAS
+  re-creating the device after an auth outage. Self-heals now:
+  `Bot.initCrypto` clears the account's shared flag and re-runs Init, which
+  re-uploads the same identity keys under the same device ID (log line
+  `device keys vanished from the homeserver, re-uploading them`). Covered by
+  `TestRecoversFromVanishedDeviceKeys`.
+- **Integration tests fail with `One-time key has invalid signature`** —
+  Go 1.27 breaks goolm's OTK signature check. Run them with the go.mod
+  toolchain: `GOTOOLCHAIN=go1.26.5 make test-integration`.
 - **Bot process exits on fatal sync error** (e.g. M_UNKNOWN_TOKEN) — by
   design; just restart it, it self-heals.
 - **Every message shows "Unable to decrypt message" in clients** — the
